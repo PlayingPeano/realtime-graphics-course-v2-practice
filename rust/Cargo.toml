@@ -11,6 +11,7 @@ members = [
     "practice08",
     "practice09",
     "practice10",
+    "practice11",
 ]
 resolver = "2"
 
@@ -22,3 +23,4 @@ glam = { version = "0.29", features = ["bytemuck"] }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+rand = "0.10"

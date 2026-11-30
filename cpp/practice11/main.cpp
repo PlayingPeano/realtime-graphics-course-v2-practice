@@ -6,11 +6,13 @@
 #include <webgpu.h>
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <numbers>
-#include <random>
 #include <unordered_set>
 
 static std::filesystem::path const projectRoot = PROJECT_ROOT;
@@ -25,7 +27,30 @@ struct CameraUniforms
 struct Particle
 {
     math::vector3f position;
+    float size;
+    float rotation;
+    float age;
+    float lifetime;
+    std::uint32_t rngState;
+    math::vector3f velocity;
+    float padding2;
 };
+
+static_assert(offsetof(Particle, size) == 12);
+static_assert(offsetof(Particle, rotation) == 16);
+static_assert(offsetof(Particle, age) == 20);
+static_assert(offsetof(Particle, rngState) == 28);
+static_assert(offsetof(Particle, velocity) == 32);
+static_assert(sizeof(Particle) == 48);
+
+struct SimulationParameters
+{
+    float deltaTime;
+    std::uint32_t activeCount;
+    std::uint32_t padding[2]{};
+};
+
+static_assert(sizeof(SimulationParameters) == 16);
 
 WGPUShaderModule createShaderModule(WGPUDevice device, std::filesystem::path const & path) {
     auto const source = loadFile(path);
@@ -63,6 +88,14 @@ WGPURenderPipeline createPipeline(WGPUDevice device, WGPUShaderModule shaderModu
     WGPUColorTargetState colorTargetState = WGPU_COLOR_TARGET_STATE_INIT;
     colorTargetState.format = surfaceFormat;
     colorTargetState.writeMask = WGPUColorWriteMask_All;
+    WGPUBlendState blendState = WGPU_BLEND_STATE_INIT;
+    blendState.color.srcFactor = WGPUBlendFactor_SrcAlpha;
+    blendState.color.dstFactor = WGPUBlendFactor_One;
+    blendState.color.operation = WGPUBlendOperation_Add;
+    blendState.alpha.srcFactor = WGPUBlendFactor_One;
+    blendState.alpha.dstFactor = WGPUBlendFactor_One;
+    blendState.alpha.operation = WGPUBlendOperation_Add;
+    colorTargetState.blend = &blendState;
 
     WGPUFragmentState fragmentState = WGPU_FRAGMENT_STATE_INIT;
     fragmentState.module = shaderModule;
@@ -70,21 +103,34 @@ WGPURenderPipeline createPipeline(WGPUDevice device, WGPUShaderModule shaderModu
     fragmentState.targetCount = 1;
     fragmentState.targets = &colorTargetState;
 
-    WGPUVertexAttribute attribute = WGPU_VERTEX_ATTRIBUTE_INIT;
-    attribute.offset = offsetof(Particle, position);
-    attribute.shaderLocation = 0;
-    attribute.format = WGPUVertexFormat_Float32x3;
+    WGPUVertexAttribute attributes[5] = {
+        WGPU_VERTEX_ATTRIBUTE_INIT,
+        WGPU_VERTEX_ATTRIBUTE_INIT,
+        WGPU_VERTEX_ATTRIBUTE_INIT,
+        WGPU_VERTEX_ATTRIBUTE_INIT,
+        WGPU_VERTEX_ATTRIBUTE_INIT,
+    };
+    attributes[0].offset = offsetof(Particle, position);
+    attributes[0].shaderLocation = 0;
+    attributes[0].format = WGPUVertexFormat_Float32x3;
+    attributes[1].offset = offsetof(Particle, size);
+    attributes[1].shaderLocation = 1;
+    attributes[1].format = WGPUVertexFormat_Float32;
+    attributes[2].offset = offsetof(Particle, rotation);
+    attributes[2].shaderLocation = 2;
+    attributes[2].format = WGPUVertexFormat_Float32;
+    attributes[3].offset = offsetof(Particle, age);
+    attributes[3].shaderLocation = 3;
+    attributes[3].format = WGPUVertexFormat_Float32;
+    attributes[4].offset = offsetof(Particle, lifetime);
+    attributes[4].shaderLocation = 4;
+    attributes[4].format = WGPUVertexFormat_Float32;
 
     WGPUVertexBufferLayout vertexBufferLayout = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
     vertexBufferLayout.arrayStride = sizeof(Particle);
-    vertexBufferLayout.attributeCount = 1;
-    vertexBufferLayout.attributes = &attribute;
+    vertexBufferLayout.attributeCount = std::size(attributes);
+    vertexBufferLayout.attributes = attributes;
     vertexBufferLayout.stepMode = WGPUVertexStepMode_Instance;
-
-    WGPUDepthStencilState depthStencilState = WGPU_DEPTH_STENCIL_STATE_INIT;
-    depthStencilState.format = WGPUTextureFormat_Depth24Plus;
-    depthStencilState.depthWriteEnabled = WGPUOptionalBool_True;
-    depthStencilState.depthCompare = WGPUCompareFunction_Less;
 
     WGPURenderPipelineDescriptor renderPipelineDescriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     renderPipelineDescriptor.layout = pipelineLayout;
@@ -95,12 +141,27 @@ WGPURenderPipeline createPipeline(WGPUDevice device, WGPUShaderModule shaderModu
     renderPipelineDescriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     renderPipelineDescriptor.primitive.cullMode = WGPUCullMode_None;
     renderPipelineDescriptor.fragment = &fragmentState;
-    renderPipelineDescriptor.depthStencil = &depthStencilState;
 
     WGPURenderPipeline renderPipeline = wgpuDeviceCreateRenderPipeline(device, &renderPipelineDescriptor);
     wgpuPipelineLayoutRelease(pipelineLayout);
 
     return renderPipeline;
+}
+
+WGPUComputePipeline createComputePipeline(WGPUDevice device, WGPUShaderModule shaderModule,
+                                          WGPUBindGroupLayout bindGroupLayout) {
+    WGPUPipelineLayoutDescriptor pipelineLayoutDescriptor = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pipelineLayoutDescriptor.bindGroupLayoutCount = 1;
+    pipelineLayoutDescriptor.bindGroupLayouts = &bindGroupLayout;
+    WGPUPipelineLayout pipelineLayout = wgpuDeviceCreatePipelineLayout(device, &pipelineLayoutDescriptor);
+
+    WGPUComputePipelineDescriptor descriptor = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    descriptor.layout = pipelineLayout;
+    descriptor.compute.module = shaderModule;
+    descriptor.compute.entryPoint = {"computeMain", WGPU_STRLEN};
+    WGPUComputePipeline pipeline = wgpuDeviceCreateComputePipeline(device, &descriptor);
+    wgpuPipelineLayoutRelease(pipelineLayout);
+    return pipeline;
 }
 
 WGPUTexture loadTexture(WGPUDevice device, WGPUQueue queue, std::filesystem::path const & path) {
@@ -140,8 +201,41 @@ WGPUTexture loadTexture(WGPUDevice device, WGPUQueue queue, std::filesystem::pat
     return texture;
 }
 
+WGPUTexture loadPaletteTexture(WGPUDevice device, WGPUQueue queue) {
+    std::uint8_t const colors[] = {
+        0,   0,   0,   0,
+        220, 28,  8,   255,
+        255, 145, 10,  255,
+        255, 255, 220, 255,
+    };
+    WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    descriptor.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    descriptor.dimension = WGPUTextureDimension_1D;
+    descriptor.size = {4, 1, 1};
+    descriptor.format = WGPUTextureFormat_RGBA8Unorm;
+    descriptor.mipLevelCount = 1;
+    WGPUTexture texture = wgpuDeviceCreateTexture(device, &descriptor);
+
+    WGPUTexelCopyTextureInfo destination{
+        .texture = texture,
+        .mipLevel = 0,
+        .origin = {0, 0, 0},
+        .aspect = WGPUTextureAspect_All,
+    };
+    WGPUTexelCopyBufferLayout layout{
+        .offset = 0,
+        .bytesPerRow = sizeof(colors),
+        .rowsPerImage = 1,
+    };
+    WGPUExtent3D size{4, 1, 1};
+    wgpuQueueWriteTexture(queue, &destination, colors, sizeof(colors), &layout, &size);
+    return texture;
+}
+
 WGPUBindGroupLayout createBindGroupLayout(WGPUDevice device) {
-    WGPUBindGroupLayoutEntry entries[3] = {
+    WGPUBindGroupLayoutEntry entries[5] = {
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
@@ -156,11 +250,40 @@ WGPUBindGroupLayout createBindGroupLayout(WGPUDevice device) {
     entries[2].binding = 2;
     entries[2].visibility = WGPUShaderStage_Fragment;
     entries[2].sampler.type = WGPUSamplerBindingType_Filtering;
+    entries[3].binding = 3;
+    entries[3].visibility = WGPUShaderStage_Fragment;
+    entries[3].texture.viewDimension = WGPUTextureViewDimension_1D;
+    entries[3].texture.sampleType = WGPUTextureSampleType_Float;
+    entries[4].binding = 4;
+    entries[4].visibility = WGPUShaderStage_Fragment;
+    entries[4].sampler.type = WGPUSamplerBindingType_Filtering;
 
     WGPUBindGroupLayoutDescriptor descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     descriptor.entries = entries;
     descriptor.entryCount = std::size(entries);
 
+    return wgpuDeviceCreateBindGroupLayout(device, &descriptor);
+}
+
+WGPUBindGroupLayout createSimulationBindGroupLayout(WGPUDevice device) {
+    WGPUBindGroupLayoutEntry entries[2] = {
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+    };
+    entries[0].binding = 0;
+    entries[0].visibility = WGPUShaderStage_Compute;
+    entries[0].buffer.type = WGPUBufferBindingType_Storage;
+    entries[0].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[0].buffer.minBindingSize = sizeof(Particle);
+    entries[1].binding = 1;
+    entries[1].visibility = WGPUShaderStage_Compute;
+    entries[1].buffer.type = WGPUBufferBindingType_Uniform;
+    entries[1].buffer.hasDynamicOffset = WGPU_FALSE;
+    entries[1].buffer.minBindingSize = sizeof(SimulationParameters);
+
+    WGPUBindGroupLayoutDescriptor descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    descriptor.entries = entries;
+    descriptor.entryCount = std::size(entries);
     return wgpuDeviceCreateBindGroupLayout(device, &descriptor);
 }
 
@@ -170,11 +293,19 @@ int main() try {
     WGPUBindGroupLayout bindGroupLayout = createBindGroupLayout(app.device());
     WGPUShaderModule shaderModule = createShaderModule(app.device(), projectRoot / "shader.wgsl");
     WGPURenderPipeline renderPipeline = createPipeline(app.device(), shaderModule, app.surfaceFormat(), bindGroupLayout);
+    WGPUBindGroupLayout simulationBindGroupLayout = createSimulationBindGroupLayout(app.device());
+    WGPUShaderModule simulationShaderModule = createShaderModule(app.device(), projectRoot / "simulate.wgsl");
+    WGPUComputePipeline simulationPipeline = createComputePipeline(
+        app.device(), simulationShaderModule, simulationBindGroupLayout);
 
     WGPUBuffer cameraUniformBuffer = createBuffer(app.device(), sizeof(CameraUniforms), WGPUBufferUsage_Uniform);
+    WGPUBuffer simulationUniformBuffer = createBuffer(
+        app.device(), sizeof(SimulationParameters), WGPUBufferUsage_Uniform);
 
     WGPUTexture particleTexture = loadTexture(app.device(), app.queue(), projectRoot / "particle.png");
     WGPUTextureView particleTextureView = wgpuTextureCreateView(particleTexture, nullptr);
+    WGPUTexture paletteTexture = loadPaletteTexture(app.device(), app.queue());
+    WGPUTextureView paletteTextureView = wgpuTextureCreateView(paletteTexture, nullptr);
 
     WGPUSamplerDescriptor samplerDescriptor = WGPU_SAMPLER_DESCRIPTOR_INIT;
     samplerDescriptor.addressModeU = WGPUAddressMode_ClampToEdge;
@@ -185,7 +316,9 @@ int main() try {
     samplerDescriptor.mipmapFilter = WGPUMipmapFilterMode_Linear;
     WGPUSampler particleSampler = wgpuDeviceCreateSampler(app.device(), &samplerDescriptor);
 
-    WGPUBindGroupEntry entries[3] = {
+    WGPUBindGroupEntry entries[5] = {
+        WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT,
@@ -197,6 +330,10 @@ int main() try {
     entries[1].textureView = particleTextureView;
     entries[2].binding = 2;
     entries[2].sampler = particleSampler;
+    entries[3].binding = 3;
+    entries[3].textureView = paletteTextureView;
+    entries[4].binding = 4;
+    entries[4].sampler = particleSampler;
 
     WGPUBindGroupDescriptor bindGroupDescriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bindGroupDescriptor.layout = bindGroupLayout;
@@ -204,23 +341,39 @@ int main() try {
     bindGroupDescriptor.entryCount = std::size(entries);
     WGPUBindGroup bindGroup = wgpuDeviceCreateBindGroup(app.device(), &bindGroupDescriptor);
 
-    std::default_random_engine rng;
-    std::uniform_real_distribution<float> distribution(-1.f, 1.f);
-
-    std::vector<Particle> particles(256);
-    for (Particle & particle : particles) {
-        particle.position = {distribution(rng) * 2.f, distribution(rng) * 0.5f, distribution(rng) * 2.f};
+    constexpr std::uint32_t particleCapacity = 256;
+    std::vector<Particle> particles(particleCapacity);
+    for (std::uint32_t i = 0; i < particles.size(); ++i) {
+        particles[i].age = -1.f;
+        particles[i].rngState = (i + 1u) * 747796405u + 2891336453u;
     }
-    WGPUBuffer particleBuffer = loadBuffer(app.device(), app.queue(), particles, WGPUBufferUsage_Vertex);
+    WGPUBuffer particleBuffer = loadBuffer(
+        app.device(), app.queue(), particles, WGPUBufferUsage_Vertex | WGPUBufferUsage_Storage);
 
-    WGPUTexture depthBuffer = nullptr;
-    WGPUTextureView depthBufferView = nullptr;
+    WGPUBindGroupEntry simulationEntries[2] = {
+        WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT,
+    };
+    simulationEntries[0].binding = 0;
+    simulationEntries[0].buffer = particleBuffer;
+    simulationEntries[0].size = sizeof(Particle) * particleCapacity;
+    simulationEntries[1].binding = 1;
+    simulationEntries[1].buffer = simulationUniformBuffer;
+    simulationEntries[1].size = sizeof(SimulationParameters);
+    WGPUBindGroupDescriptor simulationBindGroupDescriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    simulationBindGroupDescriptor.layout = simulationBindGroupLayout;
+    simulationBindGroupDescriptor.entries = simulationEntries;
+    simulationBindGroupDescriptor.entryCount = std::size(simulationEntries);
+    WGPUBindGroup simulationBindGroup = wgpuDeviceCreateBindGroup(
+        app.device(), &simulationBindGroupDescriptor);
 
     auto lastFrameStart = std::chrono::high_resolution_clock::now();
     float camera_distance = 4.f;
     float camera_rotation = 0.f;
     float camera_azimuth = std::numbers::pi_v<float> / 12.f;
     std::unordered_set<SDL_Keycode> keydown;
+    std::uint32_t activeParticleCount = 0;
+    bool paused = false;
 
     bool running = true;
     while (running) {
@@ -235,6 +388,9 @@ int main() try {
                 break;
             case SDL_EVENT_KEY_DOWN:
                 keydown.insert(event.key.key);
+                if (event.key.key == SDLK_SPACE && !event.key.repeat) {
+                    paused = !paused;
+                }
                 break;
             case SDL_EVENT_KEY_UP:
                 keydown.erase(event.key.key);
@@ -247,29 +403,13 @@ int main() try {
             continue;
         }
 
-        if (!depthBuffer || wgpuTextureGetWidth(depthBuffer) != app.width() || wgpuTextureGetHeight(depthBuffer) != app.height()) {
-            if (depthBufferView) wgpuTextureViewRelease(depthBufferView);
-            if (depthBuffer) wgpuTextureRelease(depthBuffer);
-
-            WGPUTextureDescriptor depthBufferDescriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
-            depthBufferDescriptor.usage = WGPUTextureUsage_RenderAttachment;
-            depthBufferDescriptor.dimension = WGPUTextureDimension_2D;
-            depthBufferDescriptor.size = {(std::uint32_t)app.width(), (std::uint32_t)app.height(), 1};
-            depthBufferDescriptor.format = WGPUTextureFormat_Depth24Plus;
-            depthBuffer = wgpuDeviceCreateTexture(app.device(), &depthBufferDescriptor);
-
-            WGPUTextureViewDescriptor depthBufferViewDescriptor = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-            depthBufferViewDescriptor.format = WGPUTextureFormat_Depth24Plus;
-            depthBufferViewDescriptor.dimension = WGPUTextureViewDimension_2D;
-            depthBufferViewDescriptor.mipLevelCount = 1;
-            depthBufferViewDescriptor.arrayLayerCount = 1;
-            depthBufferViewDescriptor.aspect = WGPUTextureAspect_DepthOnly;
-            depthBufferView = wgpuTextureCreateView(depthBuffer, &depthBufferViewDescriptor);
-        }
-
         auto const now = std::chrono::high_resolution_clock::now();
         float const dt = std::chrono::duration<float>(now - lastFrameStart).count();
         lastFrameStart = now;
+
+        if (!paused && activeParticleCount < particleCapacity) {
+            ++activeParticleCount;
+        }
 
         if (keydown.contains(SDLK_LEFT)) camera_rotation += 3.f * dt;
         if (keydown.contains(SDLK_RIGHT)) camera_rotation -= 3.f * dt;
@@ -290,29 +430,37 @@ int main() try {
         WGPUTextureView targetView = wgpuTextureCreateView(surfaceTexture->texture, nullptr);
         WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(app.device(), nullptr);
 
+        if (!paused && activeParticleCount > 0) {
+            SimulationParameters const parameters{
+                .deltaTime = dt,
+                .activeCount = activeParticleCount,
+            };
+            wgpuQueueWriteBuffer(
+                app.queue(), simulationUniformBuffer, 0, &parameters, sizeof(parameters));
+            WGPUComputePassEncoder simulationPass = wgpuCommandEncoderBeginComputePass(encoder, nullptr);
+            wgpuComputePassEncoderSetPipeline(simulationPass, simulationPipeline);
+            wgpuComputePassEncoderSetBindGroup(simulationPass, 0, simulationBindGroup, 0, nullptr);
+            wgpuComputePassEncoderDispatchWorkgroups(
+                simulationPass, (particleCapacity + 63) / 64, 1, 1);
+            wgpuComputePassEncoderEnd(simulationPass);
+            wgpuComputePassEncoderRelease(simulationPass);
+        }
+
         WGPURenderPassColorAttachment colorAttachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         colorAttachment.view = targetView;
         colorAttachment.loadOp = WGPULoadOp_Clear;
         colorAttachment.storeOp = WGPUStoreOp_Store;
         colorAttachment.clearValue = {0.0, 0.0, 0.0, 1.0};
 
-        WGPURenderPassDepthStencilAttachment depthStencilAttachment = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-        depthStencilAttachment.view = depthBufferView;
-        depthStencilAttachment.depthLoadOp = WGPULoadOp_Clear;
-        depthStencilAttachment.depthStoreOp = WGPUStoreOp_Discard;
-        depthStencilAttachment.depthClearValue = 1.f;
-        depthStencilAttachment.depthReadOnly = WGPU_FALSE;
-
         WGPURenderPassDescriptor renderPassDescriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
         renderPassDescriptor.colorAttachmentCount = 1;
         renderPassDescriptor.colorAttachments = &colorAttachment;
-        renderPassDescriptor.depthStencilAttachment = &depthStencilAttachment;
         WGPURenderPassEncoder renderPass = wgpuCommandEncoderBeginRenderPass(encoder, &renderPassDescriptor);
 
         wgpuRenderPassEncoderSetPipeline(renderPass, renderPipeline);
         wgpuRenderPassEncoderSetBindGroup(renderPass, 0, bindGroup, 0, nullptr);
         wgpuRenderPassEncoderSetVertexBuffer(renderPass, 0, particleBuffer, 0, WGPU_WHOLE_SIZE);
-        wgpuRenderPassEncoderDraw(renderPass, 6, particles.size(), 0, 0);
+        wgpuRenderPassEncoderDraw(renderPass, 6, activeParticleCount, 0, 0);
 
         wgpuRenderPassEncoderEnd(renderPass);
         wgpuRenderPassEncoderRelease(renderPass);
@@ -329,14 +477,19 @@ int main() try {
         wgpuTextureRelease(surfaceTexture->texture);
     }
 
-    if (depthBufferView) wgpuTextureViewRelease(depthBufferView);
-    if (depthBuffer) wgpuTextureRelease(depthBuffer);
     wgpuBufferRelease(particleBuffer);
+    wgpuBufferRelease(simulationUniformBuffer);
+    wgpuBindGroupRelease(simulationBindGroup);
+    wgpuComputePipelineRelease(simulationPipeline);
+    wgpuShaderModuleRelease(simulationShaderModule);
+    wgpuBindGroupLayoutRelease(simulationBindGroupLayout);
     wgpuBufferRelease(cameraUniformBuffer);
     wgpuBindGroupRelease(bindGroup);
     wgpuSamplerRelease(particleSampler);
     wgpuTextureViewRelease(particleTextureView);
     wgpuTextureRelease(particleTexture);
+    wgpuTextureViewRelease(paletteTextureView);
+    wgpuTextureRelease(paletteTexture);
     wgpuRenderPipelineRelease(renderPipeline);
     wgpuShaderModuleRelease(shaderModule);
     wgpuBindGroupLayoutRelease(bindGroupLayout);

@@ -12,6 +12,7 @@ members = [
     "practice09",
     "practice10",
     "practice11",
+    "practice12",
 ]
 resolver = "2"
 

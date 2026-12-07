@@ -1,5 +1,6 @@
 #include <wgpu_app.hpp>
 #include <file_utils.hpp>
+#include <image_utils.hpp>
 #include <math/math.hpp>
 
 #include <webgpu.h>
@@ -14,11 +15,14 @@
 #include <iterator>
 #include <numbers>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
 static std::filesystem::path const projectRoot = PROJECT_ROOT;
 constexpr WGPUExtent3D CLOUD_TEXTURE_SIZE{126, 86, 154};
+constexpr std::uint32_t BLUE_NOISE_SIZE = 256;
 
 struct CameraUniforms
 {
@@ -70,8 +74,90 @@ WGPUBuffer loadBuffer(WGPUDevice device, WGPUQueue queue, std::vector<T> const &
     return buffer;
 }
 
+WGPUTexture loadCloudTexture(WGPUDevice device, WGPUQueue queue, std::filesystem::path const & path) {
+    std::string const data = loadFile(path);
+    std::size_t const expectedSize = static_cast<std::size_t>(CLOUD_TEXTURE_SIZE.width)
+        * CLOUD_TEXTURE_SIZE.height * CLOUD_TEXTURE_SIZE.depthOrArrayLayers;
+    if (data.size() != expectedSize) {
+        throw std::runtime_error("Unexpected cloud data size in " + path.string() + ": expected "
+            + std::to_string(expectedSize) + " bytes, got " + std::to_string(data.size()));
+    }
+
+    WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    descriptor.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    descriptor.dimension = WGPUTextureDimension_3D;
+    descriptor.size = CLOUD_TEXTURE_SIZE;
+    descriptor.format = WGPUTextureFormat_R8Unorm;
+    descriptor.mipLevelCount = 1;
+    WGPUTexture texture = wgpuDeviceCreateTexture(device, &descriptor);
+    if (!texture)
+        throw std::runtime_error("Failed to create cloud volume texture");
+
+    WGPUTexelCopyTextureInfo destination{
+        .texture = texture,
+        .mipLevel = 0,
+        .origin = {0, 0, 0},
+        .aspect = WGPUTextureAspect_All,
+    };
+    WGPUTexelCopyBufferLayout layout{
+        .offset = 0,
+        .bytesPerRow = CLOUD_TEXTURE_SIZE.width,
+        .rowsPerImage = CLOUD_TEXTURE_SIZE.height,
+    };
+    wgpuQueueWriteTexture(queue, &destination, data.data(), data.size(), &layout, &CLOUD_TEXTURE_SIZE);
+    return texture;
+}
+
+WGPUTexture loadBlueNoiseTexture(WGPUDevice device, WGPUQueue queue, std::filesystem::path const & path) {
+    Image image = loadImage(path);
+    if (!image.pixels || image.width != BLUE_NOISE_SIZE || image.height != BLUE_NOISE_SIZE) {
+        throw std::runtime_error("Failed to load 256x256 RGBA blue noise image from " + path.string());
+    }
+    static_assert(sizeof(Image::Pixel) == 4);
+
+    WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    descriptor.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    descriptor.dimension = WGPUTextureDimension_2D;
+    descriptor.size = {image.width, image.height, 1};
+    descriptor.format = WGPUTextureFormat_RGBA8Unorm;
+    descriptor.mipLevelCount = 1;
+    WGPUTexture texture = wgpuDeviceCreateTexture(device, &descriptor);
+    if (!texture)
+        throw std::runtime_error("Failed to create blue noise texture");
+
+    WGPUTexelCopyTextureInfo destination{
+        .texture = texture,
+        .mipLevel = 0,
+        .origin = {0, 0, 0},
+        .aspect = WGPUTextureAspect_All,
+    };
+    WGPUTexelCopyBufferLayout layout{
+        .offset = 0,
+        .bytesPerRow = image.width * 4u,
+        .rowsPerImage = image.height,
+    };
+    WGPUExtent3D size{image.width, image.height, 1};
+    std::size_t const dataSize = static_cast<std::size_t>(image.width) * image.height * sizeof(Image::Pixel);
+    wgpuQueueWriteTexture(queue, &destination, image.pixels.get(), dataSize, &layout, &size);
+    return texture;
+}
+
+WGPUSampler createCloudSampler(WGPUDevice device) {
+    WGPUSamplerDescriptor descriptor = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    descriptor.addressModeU = WGPUAddressMode_ClampToEdge;
+    descriptor.addressModeV = WGPUAddressMode_ClampToEdge;
+    descriptor.addressModeW = WGPUAddressMode_ClampToEdge;
+    descriptor.magFilter = WGPUFilterMode_Linear;
+    descriptor.minFilter = WGPUFilterMode_Linear;
+    descriptor.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+    return wgpuDeviceCreateSampler(device, &descriptor);
+}
+
 WGPUBindGroupLayout createBindGroupLayout(WGPUDevice device) {
-    WGPUBindGroupLayoutEntry entries[2] = {
+    WGPUBindGroupLayoutEntry entries[5] = {
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
+        WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
         WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT,
     };
@@ -81,6 +167,17 @@ WGPUBindGroupLayout createBindGroupLayout(WGPUDevice device) {
     entries[1].binding = 1;
     entries[1].visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
     entries[1].buffer.type = WGPUBufferBindingType_Uniform;
+    entries[2].binding = 2;
+    entries[2].visibility = WGPUShaderStage_Fragment;
+    entries[2].texture.sampleType = WGPUTextureSampleType_Float;
+    entries[2].texture.viewDimension = WGPUTextureViewDimension_3D;
+    entries[3].binding = 3;
+    entries[3].visibility = WGPUShaderStage_Fragment;
+    entries[3].sampler.type = WGPUSamplerBindingType_Filtering;
+    entries[4].binding = 4;
+    entries[4].visibility = WGPUShaderStage_Fragment;
+    entries[4].texture.sampleType = WGPUTextureSampleType_Float;
+    entries[4].texture.viewDimension = WGPUTextureViewDimension_2D;
 
     WGPUBindGroupLayoutDescriptor bindGroupLayoutDescriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     bindGroupLayoutDescriptor.entries = entries;
@@ -90,8 +187,12 @@ WGPUBindGroupLayout createBindGroupLayout(WGPUDevice device) {
 }
 
 WGPUBindGroup createBindGroup(WGPUDevice device, WGPUBindGroupLayout bindGroupLayout,
-        WGPUBuffer cameraUniformBuffer, WGPUBuffer volumeUniformBuffer) {
-    WGPUBindGroupEntry entries[2] = {
+        WGPUBuffer cameraUniformBuffer, WGPUBuffer volumeUniformBuffer,
+        WGPUTextureView cloudTextureView, WGPUSampler cloudSampler, WGPUTextureView blueNoiseTextureView) {
+    WGPUBindGroupEntry entries[5] = {
+        WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT,
+        WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT,
         WGPU_BIND_GROUP_ENTRY_INIT,
     };
@@ -101,6 +202,12 @@ WGPUBindGroup createBindGroup(WGPUDevice device, WGPUBindGroupLayout bindGroupLa
     entries[1].binding = 1;
     entries[1].buffer = volumeUniformBuffer;
     entries[1].size = WGPU_WHOLE_SIZE;
+    entries[2].binding = 2;
+    entries[2].textureView = cloudTextureView;
+    entries[3].binding = 3;
+    entries[3].sampler = cloudSampler;
+    entries[4].binding = 4;
+    entries[4].textureView = blueNoiseTextureView;
 
     WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     descriptor.layout = bindGroupLayout;
@@ -119,15 +226,6 @@ WGPURenderPipeline createPipeline(WGPUDevice device, WGPUShaderModule shaderModu
     WGPUColorTargetState colorTargetState = WGPU_COLOR_TARGET_STATE_INIT;
     colorTargetState.format = surfaceFormat;
     colorTargetState.writeMask = WGPUColorWriteMask_All;
-
-    WGPUBlendState blendState = WGPU_BLEND_STATE_INIT;
-    blendState.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-    blendState.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-    blendState.color.operation = WGPUBlendOperation_Add;
-    blendState.alpha.srcFactor = WGPUBlendFactor_SrcAlpha;
-    blendState.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-    blendState.alpha.operation = WGPUBlendOperation_Add;
-    colorTargetState.blend = &blendState;
 
     WGPUFragmentState fragmentState = WGPU_FRAGMENT_STATE_INIT;
     fragmentState.module = shaderModule;
@@ -161,14 +259,21 @@ WGPURenderPipeline createPipeline(WGPUDevice device, WGPUShaderModule shaderModu
 
 int main() try {
     WgpuApp app("Practice12", 1280, 720, true);
-
     WGPUBindGroupLayout bindGroupLayout = createBindGroupLayout(app.device());
     WGPUShaderModule shaderModule = createShaderModule(app.device(), projectRoot / "shader.wgsl");
     WGPURenderPipeline renderPipeline = createPipeline(app.device(), shaderModule, app.surfaceFormat(), bindGroupLayout);
 
     WGPUBuffer cameraUniformBuffer = createBuffer(app.device(), sizeof(CameraUniforms), WGPUBufferUsage_Uniform);
     WGPUBuffer volumeUniformBuffer = createBuffer(app.device(), sizeof(VolumeUniforms), WGPUBufferUsage_Uniform);
-    WGPUBindGroup bindGroup = createBindGroup(app.device(), bindGroupLayout, cameraUniformBuffer, volumeUniformBuffer);
+    WGPUTexture cloudTexture = loadCloudTexture(app.device(), app.queue(), projectRoot / "disney_cloud.data");
+    WGPUTextureView cloudTextureView = wgpuTextureCreateView(cloudTexture, nullptr);
+    WGPUTexture blueNoiseTexture = loadBlueNoiseTexture(app.device(), app.queue(), projectRoot / "blue_noise.png");
+    WGPUTextureView blueNoiseTextureView = wgpuTextureCreateView(blueNoiseTexture, nullptr);
+    WGPUSampler cloudSampler = createCloudSampler(app.device());
+    if (!cloudTextureView || !blueNoiseTextureView || !cloudSampler)
+        throw std::runtime_error("Failed to create volume texture views or sampler");
+    WGPUBindGroup bindGroup = createBindGroup(app.device(), bindGroupLayout, cameraUniformBuffer,
+        volumeUniformBuffer, cloudTextureView, cloudSampler, blueNoiseTextureView);
 
     std::vector<Vertex> cubeVertices = {
         {{0.f, 0.f, 0.f}},
@@ -181,17 +286,11 @@ int main() try {
         {{1.f, 1.f, 1.f}},
     };
     std::vector<std::uint32_t> cubeIndices = {
-        // -Z
         0, 2, 1, 1, 2, 3,
-        // +Z
         4, 5, 6, 6, 5, 7,
-        // -Y
         0, 1, 4, 4, 1, 5,
-        // +Y
         2, 6, 3, 3, 6, 7,
-        // -X
         0, 4, 2, 2, 4, 6,
-        // +X
         1, 3, 5, 5, 3, 7,
     };
     std::uint32_t const cubeIndexCount = static_cast<std::uint32_t>(cubeIndices.size());
@@ -205,12 +304,10 @@ int main() try {
         CLOUD_TEXTURE_SIZE.depthOrArrayLayers / 100.f,
     };
     math::vector3f const cloudBboxMin = -cloudBboxMax;
-    std::filesystem::path const cloudDataPath = projectRoot / "disney_cloud.data";
-
     auto lastFrameStart = std::chrono::high_resolution_clock::now();
     float time = 0.f;
     float viewAngle = std::numbers::pi_v<float> / 6.f;
-    float cameraDistance = 4.f;
+    float cameraDistance = 3.f;
     float cameraRotation = std::numbers::pi_v<float> / 4.f;
     bool paused = false;
     std::unordered_set<SDL_Keycode> keydown;
@@ -260,7 +357,7 @@ int main() try {
         math::matrix4f const view = math::translation(math::vector{0.f, 0.f, - cameraDistance})
             * math::rotation_yz(viewAngle)
             * math::rotation_xz(cameraRotation);
-        math::matrix4f const projection = math::perspective(std::numbers::pi_v<float> / 2.f,
+        math::matrix4f const projection = math::perspective(std::numbers::pi_v<float> / 3.f,
             app.width() * 1.f / app.height(), 0.1f, 100.f);
         math::matrix4f const inverseView = math::inverse(view).value();
         CameraUniforms const cameraUniforms {
@@ -284,7 +381,7 @@ int main() try {
         colorAttachment.view = targetView;
         colorAttachment.loadOp = WGPULoadOp_Clear;
         colorAttachment.storeOp = WGPUStoreOp_Store;
-        colorAttachment.clearValue = {0.6, 0.8, 1.0, 0.0};
+        colorAttachment.clearValue = {0.6, 0.8, 1.0, 1.0};
 
         WGPURenderPassDescriptor renderPassDescriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
         renderPassDescriptor.colorAttachmentCount = 1;
@@ -314,6 +411,11 @@ int main() try {
     wgpuBufferRelease(indexBuffer);
     wgpuBufferRelease(vertexBuffer);
     wgpuBindGroupRelease(bindGroup);
+    wgpuSamplerRelease(cloudSampler);
+    wgpuTextureViewRelease(blueNoiseTextureView);
+    wgpuTextureRelease(blueNoiseTexture);
+    wgpuTextureViewRelease(cloudTextureView);
+    wgpuTextureRelease(cloudTexture);
     wgpuBufferRelease(volumeUniformBuffer);
     wgpuBufferRelease(cameraUniformBuffer);
     wgpuRenderPipelineRelease(renderPipeline);

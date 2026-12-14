@@ -13,6 +13,7 @@ members = [
     "practice10",
     "practice11",
     "practice12",
+    "practice13",
 ]
 resolver = "2"
 
@@ -25,3 +26,4 @@ pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rand = "0.10"
+gltf = "1.4"

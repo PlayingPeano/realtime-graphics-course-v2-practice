@@ -159,13 +159,13 @@ constexpr quaternion<T> slerp(quaternion<T> const & q0, quaternion<T> const & q1
     using std::acos;
     using std::abs;
 
-    auto const d = dot(q0.coords, q1.coords);
+    auto const d = dot(q0.data, q1.data);
 
     // Prevent division by zero
     if (d >= T{ 1})
-        return {lerp(q0.coords,  q1.coords, t)};
+        return {lerp(q0.data,  q1.data, t)};
     if (d <= T{-1})
-        return {lerp(q0.coords, -q1.coords, t)};
+        return {lerp(q0.data, -q1.data, t)};
 
     auto const angle = acos(abs(d));
 
@@ -173,7 +173,7 @@ constexpr quaternion<T> slerp(quaternion<T> const & q0, quaternion<T> const & q1
     auto const s = sin(angle);
     auto const w0 = sin((1 - t) * angle) / s;
     auto const w1 = sin(t * angle) / s * ((d > T{0}) ? T{1} : -T{1});
-    return {q0.coords * w0 + q1.coords * w1};
+    return {q0.data * w0 + q1.data * w1};
 }
 
 }  // namespace math

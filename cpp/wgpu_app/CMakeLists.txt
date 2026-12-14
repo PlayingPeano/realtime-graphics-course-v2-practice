@@ -28,14 +28,19 @@ add_library(wgpu_app
     include/wgpu_app.hpp
     include/file_utils.hpp
     include/image_utils.hpp
+    include/gltf_loader.hpp
     include/obj_loader.hpp
     source/wgpu_app.cpp
     source/file_utils.cpp
     source/image_utils.cpp
+    source/gltf_loader.cpp
     source/obj_loader.cpp
 )
 target_include_directories(wgpu_app PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_include_directories(wgpu_app PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/rapidjson/include
 )
 target_link_libraries(wgpu_app PUBLIC math SDL3::SDL3 wgpu-native)

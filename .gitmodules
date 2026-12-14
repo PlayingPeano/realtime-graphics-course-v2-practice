@@ -1,0 +1,3 @@
+[submodule "cpp/wgpu_app/third_party/rapidjson"]
+	path = cpp/wgpu_app/third_party/rapidjson
+	url = https://github.com/Tencent/rapidjson.git
